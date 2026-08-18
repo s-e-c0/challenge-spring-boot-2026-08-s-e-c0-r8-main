@@ -1,0 +1,369 @@
+name: dingco-self-check
+run-name: "제출 확인 · PR #${{ github.event.pull_request.number }} · ${{ github.event.pull_request.title }}"
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+concurrency:
+  group: dingco-self-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  submission-shape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_maven: ${{ steps.project-type.outputs.has_maven }}
+      has_node: ${{ steps.project-type.outputs.has_node }}
+      has_python_starter_tests: ${{ steps.project-type.outputs.has_python_starter_tests }}
+      has_java_starter_tests: ${{ steps.project-type.outputs.has_java_starter_tests }}
+      has_node_starter_tests: ${{ steps.project-type.outputs.has_node_starter_tests }}
+      has_cpp_starter_tests: ${{ steps.project-type.outputs.has_cpp_starter_tests }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check branch, evidence, and protected files
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$HEAD_BRANCH" in
+            submit/*) ;;
+            *) echo "::error::브랜치는 submit/<mission-slug> 형식이어야 합니다."; exit 1 ;;
+          esac
+          if [ "$BASE_REF" != "main" ]; then
+            echo "::error::제출 PR의 대상 브랜치는 main이어야 합니다."
+            exit 1
+          fi
+
+          MISSION_KEY="${HEAD_BRANCH#submit/}"
+          if [ "${#MISSION_KEY}" -gt 242 ] \
+            || [[ ! "$MISSION_KEY" =~ ^[a-z0-9]+(-[a-z0-9]+)*__[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+            echo "::error::미션 식별자는 submit/<module-slug>__<mission-slug> 형식이어야 합니다."
+            exit 1
+          fi
+
+          git rev-parse --verify --quiet "refs/remotes/origin/$BASE_REF" >/dev/null || {
+            echo "::error::제출 기준 브랜치를 확인할 수 없습니다. 잠시 후 다시 실행해주세요."
+            exit 1
+          }
+          MERGE_BASE="$(git merge-base "origin/$BASE_REF" "$HEAD_SHA")"
+          CHANGED_FILES="$(git diff --name-only "$MERGE_BASE" "$HEAD_SHA")"
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "::error::변경한 파일이 없습니다."
+            exit 1
+          fi
+          if echo "$CHANGED_FILES" | grep -Eq '^(\.github/workflows/|\.github/actions/|challenge\.json$|missions/)'; then
+            echo "::error::제출 PR에서는 채점 Workflow, challenge.json과 미션 원문을 바꿀 수 없습니다."
+            exit 1
+          fi
+
+          GENERATED_ARTIFACT_FAILURES=0
+          while IFS= read -r GENERATED_FILE; do
+            [ -n "$GENERATED_FILE" ] || continue
+            [ -e "$GENERATED_FILE" ] || continue
+            if [[ "$GENERATED_FILE" =~ (^|/)(\.gradle|build|out|target|dist|coverage|node_modules|\.nyc_output|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.venv|venv|htmlcov|CMakeFiles|cmake-build-[^/]*)(/|$) ]] \
+              || [[ "$GENERATED_FILE" =~ (^|/)(CMakeCache\.txt|\.coverage)$ ]] \
+              || [[ "$GENERATED_FILE" =~ \.(class|pyc|pyo|pyd|o|obj|exe|out|a|so|dylib)$ ]] \
+              || [[ "$GENERATED_FILE" =~ (^|/)solution_test$ ]]; then
+              echo "::error file=${GENERATED_FILE}::빌드·실행 결과물은 제출에 포함하지 말아주세요. 이 파일을 Git 추적에서 제거한 뒤 다시 push해주세요."
+              {
+                echo "- ❌ \`${GENERATED_FILE}\`: 코드가 아닌 빌드·실행 결과물입니다."
+                echo "  - 파일을 Git 추적에서 제거한 뒤 같은 브랜치에 다시 push해주세요. 새 챌린지 저장소에는 언어별 기본 \`.gitignore\`가 미리 포함됩니다."
+              } >> "$GITHUB_STEP_SUMMARY"
+              GENERATED_ARTIFACT_FAILURES=1
+            fi
+          done <<< "$CHANGED_FILES"
+          EVIDENCE="evidence/${MISSION_KEY}.md"
+          if [ ! -f "$EVIDENCE" ]; then
+            echo "::error::${EVIDENCE}에 시도·검증·배운 점을 짧게 남겨주세요."
+            exit 1
+          fi
+          BODY_LENGTH="$(tr -d '[:space:]' < "$EVIDENCE" | wc -c | tr -d ' ')"
+          if [ "$BODY_LENGTH" -lt 200 ]; then
+            echo "::error::${EVIDENCE}에 재현 가능한 증거와 답변을 최소 200자 이상 작성해주세요."
+            exit 1
+          fi
+          for REQUIRED_HEADING in "## 변경" "## 검증" "## 선택 근거" "## 근거형 질문" "## 리뷰 반영"; do
+            grep -Fqx "$REQUIRED_HEADING" "$EVIDENCE" || {
+              echo "::error::${EVIDENCE}에 '${REQUIRED_HEADING}' 제목이 필요합니다."
+              exit 1
+            }
+          done
+
+          PLACEHOLDER_FAILURES=0
+          while IFS= read -r -d '' SOLUTION_FILE; do
+            while IFS=: read -r LINE_NUMBER _; do
+              [ -n "$LINE_NUMBER" ] || continue
+              echo "::error file=${SOLUTION_FILE},line=${LINE_NUMBER}::아직 풀이 코드가 작성되지 않았습니다. 'TODO: solve the problem'을 실제 풀이로 바꿔주세요."
+              {
+                echo "- ❌ \`${SOLUTION_FILE}:${LINE_NUMBER}\`: \`TODO: solve the problem\`을 실제 풀이로 바꿔주세요."
+                echo "  - 수정 후 같은 브랜치에 push하면 자동으로 다시 검사합니다."
+              } >> "$GITHUB_STEP_SUMMARY"
+              PLACEHOLDER_FAILURES=1
+            done < <(grep -nF 'TODO: solve the problem' "$SOLUTION_FILE" || true)
+          done < <(find solutions -type f \( -name 'solution.py' -o -name 'Solution.java' -o -name 'solution.js' -o -name 'solution.cpp' \) -print0 2>/dev/null)
+
+          for EVIDENCE_PLACEHOLDER in \
+            '- TODO: 구현한 내용을 적어주세요.' \
+            '- TODO: 실행한 테스트와 결과를 적어주세요.' \
+            '- TODO: 알고리즘과 자료구조를 선택한 이유를 적어주세요.' \
+            '- TODO: 미션의 사고 질문에 답해주세요.' \
+            '- TODO: 받은 피드백과 반영 내용을 적어주세요.'; do
+            while IFS=: read -r LINE_NUMBER _; do
+              [ -n "$LINE_NUMBER" ] || continue
+              echo "::error file=${EVIDENCE},line=${LINE_NUMBER}::증빙 문서의 Dingco 기본 TODO 항목을 실제 시도·검증·배운 점으로 바꿔주세요."
+              {
+                echo "- ❌ \`${EVIDENCE}:${LINE_NUMBER}\`: Dingco 기본 TODO 항목을 지우고 직접 실행한 내용과 결과를 적어주세요."
+                echo "  - 수정 후 같은 브랜치에 push하면 자동으로 다시 검사합니다."
+              } >> "$GITHUB_STEP_SUMMARY"
+              PLACEHOLDER_FAILURES=1
+            done < <(grep -nFx -- "$EVIDENCE_PLACEHOLDER" "$EVIDENCE" || true)
+          done
+
+          if [ "$PLACEHOLDER_FAILURES" -ne 0 ] || [ "$GENERATED_ARTIFACT_FAILURES" -ne 0 ]; then
+            echo "::error::제출 전 수정할 항목이 남아 있습니다. 위에 표시된 파일을 모두 수정한 뒤 다시 push해주세요."
+            exit 1
+          fi
+
+          PROFILE="$(node -p "require('./challenge.json').profile")"
+          case "$PROFILE" in
+            resume)
+              echo "$CHANGED_FILES" | grep -Eq '^resume/resume\.md$' || {
+                echo "::error::매주 이력서 미션은 resume/resume.md를 실제로 개선해야 합니다."
+                exit 1
+              }
+              ;;
+            algorithm)
+              echo "$CHANGED_FILES" | grep -Eq '^solutions/' || {
+                echo "::error::알고리즘 미션은 solutions/ 아래 풀이 코드를 변경해야 합니다."
+                exit 1
+              }
+              ;;
+            spring|jpa)
+              echo "$CHANGED_FILES" | grep -Eq '^src/main/' || {
+                echo "::error::Spring/JPA 미션은 src/main 아래 실행 코드를 변경해야 합니다."
+                exit 1
+              }
+              echo "$CHANGED_FILES" | grep -Eq '^src/test/' || {
+                echo "::error::Spring/JPA 미션은 src/test 아래 회귀 테스트를 함께 변경해야 합니다."
+                exit 1
+              }
+              ;;
+            ai-native)
+              echo "$CHANGED_FILES" | grep -Eq '^(src/|test/|docs/|scripts/|\.codex/|AGENTS\.md$)' || {
+                echo "::error::AI Native 미션은 규칙, 자동화, 코드 또는 테스트를 실제로 변경해야 합니다."
+                exit 1
+              }
+              ;;
+            *)
+              echo "::error::지원하지 않는 챌린지 profile입니다: $PROFILE"
+              exit 1
+              ;;
+          esac
+
+      - name: Detect visible project checks
+        id: project-type
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f pom.xml ]; then echo "has_maven=true" >> "$GITHUB_OUTPUT"; else echo "has_maven=false" >> "$GITHUB_OUTPUT"; fi
+          if [ -f package.json ]; then echo "has_node=true" >> "$GITHUB_OUTPUT"; else echo "has_node=false" >> "$GITHUB_OUTPUT"; fi
+          if find solutions -path '*/test_solution.py' -print -quit | grep -q .; then echo "has_python_starter_tests=true" >> "$GITHUB_OUTPUT"; else echo "has_python_starter_tests=false" >> "$GITHUB_OUTPUT"; fi
+          if find solutions -path '*/SolutionTest.java' -print -quit | grep -q .; then echo "has_java_starter_tests=true" >> "$GITHUB_OUTPUT"; else echo "has_java_starter_tests=false" >> "$GITHUB_OUTPUT"; fi
+          if find solutions -path '*/solution.test.js' -print -quit | grep -q .; then echo "has_node_starter_tests=true" >> "$GITHUB_OUTPUT"; else echo "has_node_starter_tests=false" >> "$GITHUB_OUTPUT"; fi
+          if find solutions -path '*/solution_test.cpp' -print -quit | grep -q .; then echo "has_cpp_starter_tests=true" >> "$GITHUB_OUTPUT"; else echo "has_cpp_starter_tests=false" >> "$GITHUB_OUTPUT"; fi
+
+  python-starter-tests:
+    if: ${{ needs.submission-shape.outputs.has_python_starter_tests == 'true' }}
+    needs: submission-shape
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run starter Python tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          FAILED=0
+          while IFS= read -r -d '' test_file; do
+            solution_file="$(dirname "$test_file")/solution.py"
+            set +e
+            python "$test_file"
+            TEST_STATUS=$?
+            set -e
+            if [ "$TEST_STATUS" -ne 0 ]; then
+              echo "::error file=${solution_file}::Python 풀이 검증이 실패했습니다. 위 원본 로그를 확인하고 'python ${test_file}'로 다시 검증해주세요."
+              {
+                echo "## Python 풀이 검증 실패"
+                echo "- 수정 파일: \`${solution_file}\`"
+                echo "- 다시 실행: \`python ${test_file}\`"
+                echo "- 위 실행 로그의 첫 오류부터 수정한 뒤 같은 브랜치에 push해주세요."
+              } >> "$GITHUB_STEP_SUMMARY"
+              FAILED=1
+            fi
+          done < <(find solutions -path '*/test_solution.py' -print0)
+          exit "$FAILED"
+
+  java-tests:
+    if: ${{ needs.submission-shape.outputs.has_maven == 'true' }}
+    needs: submission-shape
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Run the visible project tests
+        run: mvn --batch-mode --no-transfer-progress test
+
+  java-starter-tests:
+    if: ${{ needs.submission-shape.outputs.has_maven != 'true' && needs.submission-shape.outputs.has_java_starter_tests == 'true' }}
+    needs: submission-shape
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run starter Java tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          FAILED=0
+          while IFS= read -r -d '' test_file; do
+            dir="$(dirname "$test_file")"
+            solution_file="$dir/Solution.java"
+            set +e
+            javac "$dir/Solution.java" "$test_file"
+            TEST_STATUS=$?
+            if [ "$TEST_STATUS" -eq 0 ]; then
+              java -cp "$dir" SolutionTest
+              TEST_STATUS=$?
+            fi
+            set -e
+            if [ "$TEST_STATUS" -ne 0 ]; then
+              echo "::error file=${solution_file}::Java 풀이 검증이 실패했습니다. 위 원본 컴파일·테스트 로그를 확인하고 풀이를 수정해주세요."
+              {
+                echo "## Java 풀이 검증 실패"
+                echo "- 수정 파일: \`${solution_file}\`"
+                echo "- 다시 실행: \`javac ${solution_file} ${test_file} && java -cp ${dir} SolutionTest\`"
+                echo "- 위 실행 로그의 첫 오류부터 수정한 뒤 같은 브랜치에 push해주세요."
+              } >> "$GITHUB_STEP_SUMMARY"
+              FAILED=1
+            fi
+          done < <(find solutions -path '*/SolutionTest.java' -print0)
+          exit "$FAILED"
+
+  node-tests:
+    if: ${{ needs.submission-shape.outputs.has_node == 'true' }}
+    needs: submission-shape
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  node-starter-tests:
+    if: ${{ needs.submission-shape.outputs.has_node != 'true' && needs.submission-shape.outputs.has_node_starter_tests == 'true' }}
+    needs: submission-shape
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Run starter JavaScript tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          FAILED=0
+          while IFS= read -r -d '' test_file; do
+            solution_file="$(dirname "$test_file")/solution.js"
+            set +e
+            node --test "$test_file"
+            TEST_STATUS=$?
+            set -e
+            if [ "$TEST_STATUS" -ne 0 ]; then
+              echo "::error file=${solution_file}::JavaScript 풀이 검증이 실패했습니다. 위 원본 로그를 확인하고 'node --test ${test_file}'로 다시 검증해주세요."
+              {
+                echo "## JavaScript 풀이 검증 실패"
+                echo "- 수정 파일: \`${solution_file}\`"
+                echo "- 다시 실행: \`node --test ${test_file}\`"
+                echo "- 위 실행 로그의 첫 오류부터 수정한 뒤 같은 브랜치에 push해주세요."
+              } >> "$GITHUB_STEP_SUMMARY"
+              FAILED=1
+            fi
+          done < <(find solutions -path '*/solution.test.js' -print0)
+          exit "$FAILED"
+
+  cpp-starter-tests:
+    if: ${{ needs.submission-shape.outputs.has_cpp_starter_tests == 'true' }}
+    needs: submission-shape
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run starter C++ tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          FAILED=0
+          while IFS= read -r -d '' test_file; do
+            dir="$(dirname "$test_file")"
+            solution_file="$dir/solution.cpp"
+            set +e
+            g++ -std=c++17 "$dir/solution.cpp" "$test_file" -o "$dir/solution_test"
+            TEST_STATUS=$?
+            if [ "$TEST_STATUS" -eq 0 ]; then
+              "$dir/solution_test"
+              TEST_STATUS=$?
+            fi
+            set -e
+            if [ "$TEST_STATUS" -ne 0 ]; then
+              echo "::error file=${solution_file}::C++ 풀이 검증이 실패했습니다. 위 원본 컴파일·테스트 로그를 확인하고 풀이를 수정해주세요."
+              {
+                echo "## C++ 풀이 검증 실패"
+                echo "- 수정 파일: \`${solution_file}\`"
+                echo "- 다시 실행: \`g++ -std=c++17 ${solution_file} ${test_file} -o ${dir}/solution_test && ${dir}/solution_test\`"
+                echo "- 위 실행 로그의 첫 오류부터 수정한 뒤 같은 브랜치에 push해주세요."
+              } >> "$GITHUB_STEP_SUMMARY"
+              FAILED=1
+            fi
+          done < <(find solutions -path '*/solution_test.cpp' -print0)
+          exit "$FAILED"

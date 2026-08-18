@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "profile": "spring",
+  "branchPrefix": "submit/",
+  "evidenceDirectory": "evidence",
+  "selfCheck": "mvn --batch-mode --no-transfer-progress test"
+}

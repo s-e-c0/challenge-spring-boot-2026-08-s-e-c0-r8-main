@@ -1,0 +1,49 @@
+.DS_Store
+.idea/
+.vscode/
+*.iml
+*.log
+.env
+.env.*
+!.env.example
+
+# >>> Dingco generated artifacts (managed)
+# Java / JVM
+.gradle/
+build/
+out/
+target/
+*.class
+
+# JavaScript / Node.js
+node_modules/
+dist/
+coverage/
+.nyc_output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# C / C++
+*.o
+*.obj
+*.exe
+*.out
+*.a
+*.so
+*.dylib
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+solutions/*/solution_test
+# <<< Dingco generated artifacts (managed)
